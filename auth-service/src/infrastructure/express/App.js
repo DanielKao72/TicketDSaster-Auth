@@ -19,6 +19,8 @@ const InvitationsController = require('../../adapters/controllers/InvitationsCon
 const StaffCredentialGuard = require('./middlewares/StaffCredentialGuard');
 const ErrorHandler = require('./middlewares/ErrorHandler');
 const FailedAttemptLimiter = require('./middlewares/FailedAttemptLimiter');
+const RequestLogger = require('./middlewares/RequestLogger');
+const Logger = require('../logging/Logger');
 const AuthRoutes = require('./routes/AuthRoutes');
 const InvitationsRoutes = require('./routes/InvitationsRoutes');
 
@@ -45,8 +47,12 @@ class App {
     // ResiliencePolicy per store ({ postgres, redis }), from Persistence. Only
     // read by /health; the in-memory stores used by the tests need none.
     resilience = {},
+    // pino logger from src/index.js (issue #22); silent by default so the
+    // tests print nothing.
+    logger = Logger.silent(),
   } = {}) {
     this.resilience = resilience;
+    this.requestLogger = new RequestLogger({ logger });
     this.trustProxy = trustProxy;
 
     // The same invitationRepository and invitationExpirationStore back
@@ -73,7 +79,7 @@ class App {
     this.invitationsRoutes = new InvitationsRoutes({
       invitationsController: new InvitationsController({ generateInvitation }),
       staffCredentialGuard: new StaffCredentialGuard(staffCredentials),
-      invitationsLimiter: new FailedAttemptLimiter(rateLimit),
+      invitationsLimiter: new FailedAttemptLimiter({ ...rateLimit, logger }),
     });
 
     this.authRoutes = new AuthRoutes({
@@ -84,19 +90,22 @@ class App {
         expiresInSeconds: config.jwt.expiresInSeconds,
       }),
       tokenController: new TokenController({ tokenService }),
-      loginLimiter: new FailedAttemptLimiter(rateLimit),
+      loginLimiter: new FailedAttemptLimiter({ ...rateLimit, logger }),
     });
 
-    this.errorHandler = new ErrorHandler();
+    this.errorHandler = new ErrorHandler({ logger });
   }
 
-  // Returns the Express application. Keep the middleware order: routes, then
-  // the 404 handler, then the error handler.
+  // Returns the Express application. Keep the middleware order: request log,
+  // routes, then the 404 handler, then the error handler.
   build() {
     const app = express();
     app.set('trust proxy', this.trustProxy);
     // Do not advertise the framework (and its version range) to clients.
     app.disable('x-powered-by');
+
+    // First, so every request gets one log line and req.log for later handlers.
+    app.use(this.requestLogger.handle);
 
     /**
      * @openapi
@@ -140,7 +149,7 @@ class App {
 
     // Mounted before the global JSON parser on purpose: the invitations router
     // parses its own body once the staff guard has let the request through.
-    app.use('/invitations', this.invitationsRoutes.build());
+    app.use(this.invitationsRoutes.build());
 
     app.use(express.json());
 

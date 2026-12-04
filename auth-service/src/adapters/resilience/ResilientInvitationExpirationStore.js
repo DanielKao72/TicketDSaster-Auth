@@ -12,9 +12,9 @@ class ResilientInvitationExpirationStore extends InvitationExpirationStore {
    * @param {object} deps
    * @param {InvitationExpirationStore} deps.inner
    * @param {{ execute: Function }} deps.policy
-   * @param {{ warn: Function }} [deps.logger]
+   * @param {{ warn: Function }} [deps.logger] pino-style logger; silent when omitted
    */
-  constructor({ inner, policy, logger = console }) {
+  constructor({ inner, policy, logger = { warn: () => {} } }) {
     super();
     this.inner = inner;
     this.policy = policy;
@@ -32,7 +32,8 @@ class ResilientInvitationExpirationStore extends InvitationExpirationStore {
   async revoke(code) {
     return this.policy.execute(() => this.inner.revoke(code), {
       fallback: () => {
-        this.logger.warn('[auth-service] could not revoke an invitation code; its key will expire on its own');
+        // The code itself is never logged (issue #22).
+        this.logger.warn({ dependency: 'redis' }, 'could not revoke an invitation code; its key will expire on its own');
       },
     });
   }

@@ -9,6 +9,10 @@ const express = require('express');
 // caller without a staff credential gets a 401 even when it sends a malformed
 // body, and the server does not parse bodies for requests it will reject.
 //
+// Like AuthRoutes, the router is mounted at the root and the route declares
+// its full path, so Express keeps `/invitations` as the route template even
+// when the handler fails (the request log reads it, issue #22).
+//
 // The failed-attempt limiter goes first, so guessing the staff credential is
 // rate limited too: a blocked client gets a 429 before the guard runs.
 class InvitationsRoutes {
@@ -77,7 +81,7 @@ class InvitationsRoutes {
      *       503: { $ref: '#/components/responses/ServiceUnavailable' }
      */
     router.post(
-      '/',
+      '/invitations',
       this.invitationsLimiter.handle,
       this.staffCredentialGuard.handle,
       express.json(),
