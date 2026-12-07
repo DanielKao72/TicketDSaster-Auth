@@ -1,4 +1,4 @@
-// OpenTelemetry bootstrap (issue #23). Loaded as a preload, before anything
+// OpenTelemetry bootstrap: traces (issue #23) and metrics (issue #24). Loaded as a preload, before anything
 // else: `node --require ./src/infrastructure/observability/Telemetry.js src/index.js`.
 // Auto-instrumentation patches modules when they are first required, so if
 // express, pg, redis or pino were loaded earlier their spans would silently
@@ -11,8 +11,15 @@
 // environment is read only through config/Env.js (see AGENTS.md).
 require('dotenv').config({ quiet: true });
 
-const { trace, context, propagation } = require('@opentelemetry/api');
+const { trace, context, propagation, metrics } = require('@opentelemetry/api');
 const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
+const {
+  OTLPMetricExporter,
+  AggregationTemporalityPreference,
+} = require('@opentelemetry/exporter-metrics-otlp-http');
+const { MeterProvider, PeriodicExportingMetricReader } = require('@opentelemetry/sdk-metrics');
+const { HostMetrics } = require('@opentelemetry/host-metrics');
+const { RuntimeNodeInstrumentation } = require('@opentelemetry/instrumentation-runtime-node');
 const {
   TracerProvider,
   BatchSpanProcessor,
@@ -35,7 +42,14 @@ class Telemetry {
   // The Docker healthcheck calls it every 30 s.
   static HEALTH_PATH = '/health';
 
+  // Same as Alloy's scrape interval, so both pipelines line up in Grafana.
+  static DEFAULT_METRIC_EXPORT_INTERVAL_MS = 15000;
+  // Process CPU and memory only: the platform has no per-container metrics
+  // (no cAdvisor), and host-wide figures would describe the node, not us.
+  static HOST_METRIC_GROUPS = ['process.cpu', 'process.memory'];
+
   static provider = null;
+  static meterProvider = null;
 
   /**
    * Off unless an OTLP endpoint is configured, so `npm test`, CI and plain
@@ -52,10 +66,23 @@ class Telemetry {
     return cmdName;
   }
 
+  /** @param {NodeJS.ProcessEnv} [env] */
+  static metricExportIntervalMs(env = process.env) {
+    const value = Number(env.OTEL_METRIC_EXPORT_INTERVAL);
+    return Number.isInteger(value) && value > 0 ? value : Telemetry.DEFAULT_METRIC_EXPORT_INTERVAL_MS;
+  }
+
   static instrumentations() {
     return [
+      // Also emits the stable http.server.request.duration histogram (issue
+      // #24) with http.request.method, http.route (the template, absent for
+      // unmatched paths, so 404s add no series) and http.response.status_code.
+      // Ignored requests (/health) get neither a span nor a measurement.
       new HttpInstrumentation({
         ignoreIncomingRequestHook: (req) => req.url === Telemetry.HEALTH_PATH,
+        // The service makes no outgoing HTTP calls of its own: the only ones
+        // are the OTLP exports, which would show up as client metrics.
+        disableOutgoingRequestInstrumentation: true,
       }),
       // Names the server span after the route template (`POST /auth/login`).
       // Plain middleware (query, expressInit, jsonParser, ...) gets no span:
@@ -63,12 +90,17 @@ class Telemetry {
       new ExpressInstrumentation({ ignoreLayersType: ['middleware'] }),
       // false: query parameters (usernames, password hashes) are never
       // recorded. Statements are parameterized, so db.query.text is safe.
+      // With a MeterProvider it also reports pool saturation (issue #24):
+      // db.client.connection.count (idle/used), .pending_requests and .max.
       new PgInstrumentation({ enhancedDatabaseReporting: false }),
       new RedisInstrumentation({ dbStatementSerializer: Telemetry.redisStatement }),
       // Adds trace_id / span_id / trace_flags to every log line written inside
       // a span (closes the trace part of #22). Log sending stays off: Alloy
       // already ships stdout to Loki, so OTLP logs would be duplicates.
       new PinoInstrumentation({ disableLogSending: true }),
+      // Event loop delay and utilization, heap and GC (issue #24). bcrypt runs
+      // on the libuv threadpool, but a saturated pool shows up here as latency.
+      new RuntimeNodeInstrumentation(),
     ];
   }
 
@@ -80,16 +112,32 @@ class Telemetry {
       .merge(detectResources({ detectors: [envDetector] }));
   }
 
+  // Metrics are pushed over OTLP rather than scraped from a /metrics route,
+  // which Traefik would publish on the tailnet. Cumulative temporality is
+  // what Prometheus expects.
+  static createMeterProvider(resource, env = process.env) {
+    return new MeterProvider({
+      resource,
+      readers: [
+        new PeriodicExportingMetricReader({
+          exporter: new OTLPMetricExporter({ temporalityPreference: AggregationTemporalityPreference.CUMULATIVE }),
+          exportIntervalMillis: Telemetry.metricExportIntervalMs(env),
+        }),
+      ],
+    });
+  }
+
   // Built from the individual SDK packages rather than @opentelemetry/sdk-node,
   // which loads every exporter (gRPC, Prometheus, Zipkin, logs, metrics) on
   // startup whether or not it is used.
-  /** @returns {TracerProvider | null} the running provider, or null when disabled */
+  /** @returns {TracerProvider | null} the running tracer provider, or null when disabled */
   static start(env = process.env) {
     if (Telemetry.provider || !Telemetry.isEnabled(env)) {
       return Telemetry.provider;
     }
+    const resource = Telemetry.resource();
     const provider = new TracerProvider({
-      resource: Telemetry.resource(),
+      resource,
       // Traefik already samples every request (sampleRate 1.0): follow its
       // decision, and record root spans that start here.
       sampler: new ParentBasedSampler({ root: new AlwaysOnSampler() }),
@@ -100,22 +148,29 @@ class Telemetry {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
     propagation.setGlobalPropagator(new W3CTraceContextPropagator());
     trace.setGlobalTracerProvider(provider);
-    registerInstrumentations({ tracerProvider: provider, instrumentations: Telemetry.instrumentations() });
-    // Traces only for now; #24 adds the MeterProvider here.
+
+    const meterProvider = Telemetry.createMeterProvider(resource, env);
+    metrics.setGlobalMeterProvider(meterProvider);
+    new HostMetrics({ meterProvider, metricGroups: Telemetry.HOST_METRIC_GROUPS }).start();
+
+    registerInstrumentations({
+      tracerProvider: provider,
+      meterProvider,
+      instrumentations: Telemetry.instrumentations(),
+    });
     Telemetry.provider = provider;
+    Telemetry.meterProvider = meterProvider;
     return provider;
   }
 
-  // Flushes the last spans on SIGTERM/SIGINT. Never throws: an unreachable
-  // collector must not break the shutdown.
+  // Flushes the last spans and metrics on SIGTERM/SIGINT. Never throws: an
+  // unreachable collector must not break the shutdown.
   static async shutdown() {
-    const { provider } = Telemetry;
+    const { provider, meterProvider } = Telemetry;
     Telemetry.provider = null;
-    try {
-      await provider?.shutdown();
-    } catch {
-      // Spans that could not be exported are dropped.
-    }
+    Telemetry.meterProvider = null;
+    // Data that could not be exported is dropped.
+    await Promise.allSettled([provider?.shutdown(), meterProvider?.shutdown()]);
   }
 }
 
