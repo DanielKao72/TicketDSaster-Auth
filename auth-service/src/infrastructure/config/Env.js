@@ -1,5 +1,7 @@
 require('dotenv').config();
 
+const { version } = require('../../../package.json');
+
 function required(name, fallback) {
   const value = process.env[name] ?? fallback;
   if (value === undefined) {
@@ -37,6 +39,10 @@ function parseTrustProxy(value) {
 module.exports = {
   port: Number(process.env.PORT || 4000),
   nodeEnv: process.env.NODE_ENV || 'development',
+  version,
+
+  // Issue #22: fatal, error, warn, info, debug, trace or silent.
+  logLevel: process.env.LOG_LEVEL || 'info',
 
   jwt: {
     secret: required('JWT_SECRET'),

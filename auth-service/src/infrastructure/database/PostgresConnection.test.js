@@ -17,7 +17,8 @@ describe('PostgresConnection', () => {
       connection.pool.emit('error', new Error('terminating connection due to administrator command')),
     );
     assert.equal(logged.length, 1);
-    assert.match(logged[0].join(' '), /terminating connection due to administrator command/);
+    // pino style: the error goes in the first argument as { err }.
+    assert.match(logged[0][0].err.message, /terminating connection due to administrator command/);
 
     await connection.close();
   });

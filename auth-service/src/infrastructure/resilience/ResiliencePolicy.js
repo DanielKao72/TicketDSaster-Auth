@@ -16,6 +16,7 @@ const InvalidCredentialsError = require('../../core/use-cases/errors/InvalidCred
 const InvalidInvitationError = require('../../core/use-cases/errors/InvalidInvitationError');
 const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyExistsError');
 const ServiceUnavailableError = require('../../core/use-cases/errors/ServiceUnavailableError');
+const Logger = require('../logging/Logger');
 
 // Business outcomes are answers, not failures of the store: they are never
 // retried, never count towards opening the circuit and reach the caller as is.
@@ -60,7 +61,7 @@ class ResiliencePolicy {
    * @param {{ consecutiveFailures: number, halfOpenAfterMs: number }} options.breaker
    * @param {{ warn: Function }} [options.logger]
    */
-  constructor({ name, timeoutMs, budgetMs, retry: retryOptions, breaker: breakerOptions, logger = console }) {
+  constructor({ name, timeoutMs, budgetMs, retry: retryOptions, breaker: breakerOptions, logger = Logger.silent() }) {
     this.name = name;
     this.retryAfterSeconds = Math.ceil(breakerOptions.halfOpenAfterMs / 1000);
     this.handler = handleWhen((error) => !isBusinessError(error));
@@ -81,9 +82,11 @@ class ResiliencePolicy {
       breaker: new ConsecutiveBreaker(breakerOptions.consecutiveFailures),
     });
 
-    this.circuitBreakerPolicy.onBreak(() => logger.warn(`[auth-service] ${name} circuit open`));
-    this.circuitBreakerPolicy.onHalfOpen(() => logger.warn(`[auth-service] ${name} circuit half-open`));
-    this.circuitBreakerPolicy.onReset(() => logger.warn(`[auth-service] ${name} circuit closed`));
+    this.circuitBreakerPolicy.onBreak(() => logger.warn({ dependency: name, circuit: 'open' }, `${name} circuit open`));
+    this.circuitBreakerPolicy.onHalfOpen(() =>
+      logger.warn({ dependency: name, circuit: 'half-open' }, `${name} circuit half-open`),
+    );
+    this.circuitBreakerPolicy.onReset(() => logger.warn({ dependency: name, circuit: 'closed' }, `${name} circuit closed`));
   }
 
   /**
