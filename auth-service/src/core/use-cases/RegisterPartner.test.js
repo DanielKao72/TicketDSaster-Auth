@@ -11,6 +11,9 @@ const { ROLES } = require('../domain/Roles');
 const BcryptPasswordHasher = require('../../adapters/services/BcryptPasswordHasher');
 const InMemoryUnitOfWork = require('../../adapters/repositories/InMemoryUnitOfWork');
 const InMemoryUserRepository = require('../../adapters/repositories/InMemoryUserRepository');
+const NoopAuthMetrics = require('../../adapters/services/NoopAuthMetrics');
+const InMemoryAuthMetrics = require('../../adapters/services/InMemoryAuthMetrics');
+const ServiceUnavailableError = require('./errors/ServiceUnavailableError');
 
 const passwordHasher = new BcryptPasswordHasher();
 
@@ -21,6 +24,7 @@ function registerPartner({
   credentialRepository,
   invitationRepository,
   invitationExpirationStore = makeFakeExpirationStore({ activeByDefault: true }),
+  metrics = new NoopAuthMetrics(),
   ...input
 }) {
   const unitOfWork = new InMemoryUnitOfWork({ userRepository, credentialRepository, invitationRepository });
@@ -31,6 +35,7 @@ function registerPartner({
     passwordHasher,
     invitationExpirationStore,
     unitOfWork,
+    metrics,
   }).execute(input);
 }
 
@@ -416,6 +421,99 @@ describe('RegisterPartner', () => {
         UserAlreadyExistsError,
       );
       assert.equal(invitation.used, false);
+    });
+  });
+
+  // Issue #25: every attempt is counted once, by outcome and invitation role
+  // (unknown until the invitation is read).
+  describe('métricas', () => {
+    async function attempt({ invitations = [], existingUsers = [], ...overrides }) {
+      const metrics = new InMemoryAuthMetrics();
+      await registerPartner({
+        username: 'ana',
+        password: 'mySecret123',
+        invitationCode: 'INV-M',
+        userRepository: makeFakeUserRepository(existingUsers),
+        credentialRepository: makeFakeCredentialRepository(),
+        invitationRepository: makeFakeInvitationRepository(invitations),
+        metrics,
+        ...overrides,
+      }).catch(() => {});
+      return metrics;
+    }
+
+    test('success con el rol de la invitación y la edad del código', async () => {
+      const invitation = new Invitation({
+        code: 'INV-M',
+        role: ROLES.ORGANIZER,
+        createdAt: new Date(Date.now() - 42_000),
+      });
+
+      const metrics = await attempt({ invitations: [invitation] });
+
+      assert.deepEqual(metrics.argsOf('registrationAttempted'), [['success', ROLES.ORGANIZER]]);
+      const [[ageSeconds]] = metrics.argsOf('invitationRedeemed');
+      assert.ok(ageSeconds >= 42 && ageSeconds < 60, `edad ${ageSeconds}`);
+    });
+
+    const cases = [
+      ['invalid_input', 'unknown', { password: 'short' }],
+      ['user_exists', 'unknown', { existingUsers: [{ id: 'u0', username: 'ana' }] }],
+      ['invitation_not_found', 'unknown', {}],
+      ['invitation_used', ROLES.VENUE_OWNER, { used: true }],
+      ['invitation_expired', ROLES.ORGANIZER, { invitationExpirationStore: makeFakeExpirationStore() }],
+    ];
+    for (const [outcome, role, { used, ...overrides }] of cases) {
+      test(`${outcome} con role=${role}`, async () => {
+        const invitations =
+          outcome === 'invitation_not_found' ? [] : [new Invitation({ code: 'INV-M', role: role === 'unknown' ? ROLES.ORGANIZER : role })];
+        if (used) invitations[0].markUsed();
+
+        const metrics = await attempt({ invitations, ...overrides });
+
+        assert.deepEqual(metrics.argsOf('registrationAttempted'), [[outcome, role]]);
+        assert.equal(metrics.count('invitationRedeemed'), 0);
+      });
+    }
+
+    test('invitation_used si otra petición consumió el código a la vez (error del adaptador)', async () => {
+      const invitation = new Invitation({ code: 'INV-M', role: ROLES.VENUE_OWNER });
+      const invitationRepository = makeFakeInvitationRepository([invitation]);
+      invitationRepository.save = async () => {
+        throw new InvalidInvitationError('Invitation code has already been used', {
+          reason: InvalidInvitationError.REASONS.USED,
+        });
+      };
+
+      const metrics = await attempt({ invitationRepository });
+
+      assert.deepEqual(metrics.argsOf('registrationAttempted'), [['invitation_used', ROLES.VENUE_OWNER]]);
+    });
+
+    test('unavailable si un store no responde', async () => {
+      const metrics = await attempt({
+        userRepository: {
+          findByUsername: async () => {
+            throw new ServiceUnavailableError({ dependency: 'postgres', retryAfterSeconds: 10 });
+          },
+        },
+      });
+
+      assert.deepEqual(metrics.argsOf('registrationAttempted'), [['unavailable', 'unknown']]);
+    });
+
+    test('un error inesperado no se cuenta', async () => {
+      const invitation = new Invitation({ code: 'INV-M', role: ROLES.ORGANIZER });
+      const metrics = await attempt({
+        invitations: [invitation],
+        credentialRepository: {
+          create: async () => {
+            throw new Error('bug');
+          },
+        },
+      });
+
+      assert.equal(metrics.count('registrationAttempted'), 0);
     });
   });
 });

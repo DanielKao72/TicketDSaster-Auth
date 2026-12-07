@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto');
 
 const UsernamePolicy = require('../domain/UsernamePolicy');
 const InvalidCredentialsError = require('./errors/InvalidCredentialsError');
+const ServiceUnavailableError = require('./errors/ServiceUnavailableError');
 
 class LoginPartner {
   /**
@@ -9,14 +10,33 @@ class LoginPartner {
    * @param {import('../../ports/interfaces').UserRepository} deps.userRepository
    * @param {import('../../ports/interfaces').CredentialRepository} deps.credentialRepository
    * @param {import('../../ports/interfaces').PasswordHasher} deps.passwordHasher
+   * @param {import('../../ports/interfaces').AuthMetrics} deps.metrics
    */
-  constructor({ userRepository, credentialRepository, passwordHasher }) {
+  constructor({ userRepository, credentialRepository, passwordHasher, metrics }) {
     this.userRepository = userRepository;
     this.credentialRepository = credentialRepository;
     this.passwordHasher = passwordHasher;
+    this.metrics = metrics;
   }
 
-  async execute({ username, password }) {
+  // Issue #25: every attempt is counted once, by outcome. The rate-limited
+  // ones never reach the use case; the limiter records them.
+  async execute(input) {
+    try {
+      const user = await this.#authenticate(input);
+      this.metrics.loginAttempted('success');
+      return user;
+    } catch (error) {
+      if (error instanceof InvalidCredentialsError) {
+        this.metrics.loginAttempted('invalid_credentials');
+      } else if (error instanceof ServiceUnavailableError) {
+        this.metrics.loginAttempted('unavailable');
+      }
+      throw error;
+    }
+  }
+
+  async #authenticate({ username, password }) {
     // Same normalization as on registration; the lookup is case-insensitive.
     const user = await this.userRepository.findByUsername(UsernamePolicy.normalize(username));
     const credential = user ? await this.credentialRepository.findByUserId(user.id) : null;

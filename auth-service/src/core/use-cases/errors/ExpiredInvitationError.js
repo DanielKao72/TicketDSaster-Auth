@@ -5,7 +5,7 @@ const InvalidInvitationError = require('./InvalidInvitationError');
 // reject expired ones.
 class ExpiredInvitationError extends InvalidInvitationError {
   constructor(message = 'Invitation code has expired') {
-    super(message);
+    super(message, { reason: InvalidInvitationError.REASONS.EXPIRED });
     this.name = 'ExpiredInvitationError';
   }
 }

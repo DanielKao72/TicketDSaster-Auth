@@ -8,6 +8,7 @@ const ResiliencePolicy = require('./ResiliencePolicy');
 const InMemoryTracing = require('../observability/InMemoryTracing');
 const ServiceUnavailableError = require('../../core/use-cases/errors/ServiceUnavailableError');
 const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyExistsError');
+const InMemoryAuthMetrics = require('../../adapters/services/InMemoryAuthMetrics');
 
 const silentLogger = { warn: () => {} };
 
@@ -20,6 +21,7 @@ function createPolicy({
   maxAttempts = 2,
   consecutiveFailures = 3,
   halfOpenAfterMs = 60,
+  metrics,
 } = {}) {
   return new ResiliencePolicy({
     name: 'redis',
@@ -28,6 +30,7 @@ function createPolicy({
     retry: { maxAttempts, initialDelayMs: 1, maxDelayMs: 2 },
     breaker: { consecutiveFailures, halfOpenAfterMs },
     logger: silentLogger,
+    metrics,
   });
 }
 
@@ -209,5 +212,41 @@ describe('ResiliencePolicy: trazas (issue #23)', () => {
     const [span] = tracing.spans();
     assert.equal(span.status.code, SpanStatusCode.UNSET);
     assert.equal(span.events.length, 0);
+  });
+
+  // Issue #25: retries and fallbacks per store, and the circuit state gauge.
+  describe('métricas', () => {
+    test('cuenta reintentos y el fallback con el nombre del store', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ maxAttempts: 2, metrics });
+
+      await assert.rejects(() => policy.execute(flakyOperation(10)), ServiceUnavailableError);
+
+      assert.equal(metrics.count('dependencyRetried', 'redis'), 2);
+      assert.deepEqual(metrics.argsOf('dependencyFellBack'), [['redis']]);
+    });
+
+    test('un error de negocio no se reintenta ni cuenta como fallback', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ metrics });
+
+      await assert.rejects(() => policy.execute(async () => {
+        throw new UserAlreadyExistsError('ana');
+      }), UserAlreadyExistsError);
+
+      assert.equal(metrics.calls.length, 0);
+    });
+
+    test('el gauge lee el estado del circuito: closed y luego open', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ maxAttempts: 0, consecutiveFailures: 2, metrics });
+      const readState = metrics.circuitReaders.get('redis');
+
+      assert.equal(readState(), 'closed');
+      for (let call = 0; call < 2; call += 1) {
+        await assert.rejects(() => policy.execute(flakyOperation(1)));
+      }
+      assert.equal(readState(), 'open');
+    });
   });
 });

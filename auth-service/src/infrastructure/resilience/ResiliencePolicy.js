@@ -18,6 +18,7 @@ const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyE
 const ServiceUnavailableError = require('../../core/use-cases/errors/ServiceUnavailableError');
 const Logger = require('../logging/Logger');
 const Tracing = require('../observability/Tracing');
+const NoopAuthMetrics = require('../../adapters/services/NoopAuthMetrics');
 
 // Business outcomes are answers, not failures of the store: they are never
 // retried, never count towards opening the circuit and reach the caller as is.
@@ -57,6 +58,8 @@ const STATE_NAMES = {
 // `circuit.state`) that records retries, timeouts, the circuit opening and the
 // fallback as events, so a slow 503 explains itself in the trace. The span is
 // marked as failed only when the store failed, never for business errors.
+// Issue #25: retries and fallbacks are also counted per store, and the circuit
+// state is exposed as a gauge (the same value /health reports).
 class ResiliencePolicy {
   /**
    * @param {object} options
@@ -65,9 +68,19 @@ class ResiliencePolicy {
    * @param {{ maxAttempts: number, initialDelayMs: number, maxDelayMs: number }} options.retry
    * @param {{ consecutiveFailures: number, halfOpenAfterMs: number }} options.breaker
    * @param {{ warn: Function }} [options.logger]
+   * @param {import('../../ports/interfaces').AuthMetrics} [options.metrics]
    */
-  constructor({ name, timeoutMs, budgetMs, retry: retryOptions, breaker: breakerOptions, logger = Logger.silent() }) {
+  constructor({
+    name,
+    timeoutMs,
+    budgetMs,
+    retry: retryOptions,
+    breaker: breakerOptions,
+    logger = Logger.silent(),
+    metrics = new NoopAuthMetrics(),
+  }) {
     this.name = name;
+    this.metrics = metrics;
     this.retryAfterSeconds = Math.ceil(breakerOptions.halfOpenAfterMs / 1000);
     this.handler = handleWhen((error) => !isBusinessError(error));
 
@@ -95,16 +108,19 @@ class ResiliencePolicy {
 
     // cockatiel emits these synchronously inside the call, so the active span
     // is the one execute() opened for that call.
-    this.retryPolicy.onRetry((reason) =>
+    this.retryPolicy.onRetry((reason) => {
+      metrics.dependencyRetried(name);
       Tracing.addEvent('retry', {
         'retry.attempt': reason.attempt,
         'retry.delay_ms': reason.delay,
         ...('error' in reason && { 'error.type': reason.error?.name }),
-      }),
-    );
+      });
+    });
     this.timeoutPolicy.onTimeout(() => Tracing.addEvent('timeout', { 'timeout.ms': timeoutMs }));
     this.budgetPolicy?.onTimeout(() => Tracing.addEvent('budget_exceeded', { 'budget.ms': budgetMs }));
     this.circuitBreakerPolicy.onBreak(() => Tracing.addEvent('circuit_open'));
+
+    metrics.observeCircuitState(name, () => this.state);
   }
 
   /**
@@ -129,6 +145,7 @@ class ResiliencePolicy {
       (span) => {
         const serveFallback = () => {
           span.addEvent('fallback', { 'circuit.state': this.state });
+          this.metrics.dependencyFellBack(this.name);
           Tracing.markFailed(span, `${this.name} unavailable`);
           return onFailure ? onFailure() : this.unavailable();
         };

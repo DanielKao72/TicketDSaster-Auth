@@ -1,12 +1,15 @@
-# Pending changes in malevolent-shrine (issues #22, #23, #24)
+# Pending changes in malevolent-shrine (issues #22, #23, #24, #25)
 
-The auth-service side of logging (#22), tracing (#23) and metrics (#24) is done in this repo. The platform side lives in [`CarlosHPlata/malevolent-shrine`](https://github.com/CarlosHPlata/malevolent-shrine) and **has not been applied yet**. This file collects every change it needs, checked against that repo's `main` (its README "Observability" section, `appDefinitions/ninjava/auth-service.yml`, `observability/alloy/config.alloy` and `observability/grafana/provisioning/datasources/datasources.yml`).
+The auth-service side of logging (#22), tracing (#23), metrics (#24) and business metrics and alerts (#25) is done in this repo. The platform side lives in [`CarlosHPlata/malevolent-shrine`](https://github.com/CarlosHPlata/malevolent-shrine) and **has not been applied yet**. This file collects every change it needs, checked against that repo's `main` (its README "Observability" section, `appDefinitions/ninjava/auth-service.yml`, `observability/alloy/config.alloy` and `observability/grafana/provisioning/datasources/datasources.yml`).
 
-Order: release a new image first (step 0), then one PR to malevolent-shrine with steps 1–3, then the manual steps 4–5.
+Order:
+1. Release a new image (step 0).
+2. One PR to malevolent-shrine with steps 1–3 and 4b.
+3. The manual steps 4 and 5.
 
 ## 0. Release an image that includes the changes (this repo)
 
-`auth-service.yml` uses `imagePullPolicy: Pinned`: Shrine keeps running the version it recorded, and the current one predates #22–#24.
+`auth-service.yml` uses `imagePullPolicy: Pinned`: Shrine keeps running the version it recorded, and the current one predates #22–#25.
 
 1. Release `develop` to `main` (PR, squash) and tag it, e.g. `v0.3.0`. The tag triggers `publish-image.yml`, which pushes `ninjava-auth-service:v0.3.0` (the `runner` stage, Node 22, preloading `Telemetry.js`).
 2. After the malevolent-shrine PR is merged: `shrine bump application auth-service -v v0.3.0`, then deploy.
@@ -89,7 +92,23 @@ Do not turn `trace_id` into a label (unbounded cardinality). The issue calls thi
 
 ## 4. Grafana: import the dashboard (manual, after deploy)
 
+The dashboard includes the "Business" row (#25). If an earlier version was already imported, import it again and choose **Overwrite**: the uid is the same, `ninjava-auth-service`.
+
 The platform provisions datasources only. In Grafana (`https://apps.tail9a6ddb.ts.net/grafana`): **Dashboards → New → Import**, upload [`auth-service-dashboard.json`](auth-service-dashboard.json), pick the `Prometheus` datasource. Defaults: `job=ninjava/auth-service`, `traefik_service=ninjava-auth-service@file`. Check that the Traefik `service` label really is `ninjava-auth-service@file` in Explore (`traefik_service_requests_total`) and change the variable if not.
+
+## 4b. `observability/grafana/provisioning/alerting/`: alert rules (#25)
+
+Copy [`auth-service-alerts.yml`](auth-service-alerts.yml) to `observability/grafana/provisioning/alerting/auth-service-alerts.yml`. Grafana 12.2 mounts the whole `./grafana/provisioning` directory, so `docker-compose.yml` needs no change. Restart Grafana (`docker restart observability.grafana`) so it loads the rules.
+
+What it creates:
+- three rules in the folder `ninjava`, group `auth-service`, on the datasource uid `prometheus` (the one `datasources.yml` already defines)
+- labels `team=ninjava`, `service=auth-service` and `severity` (`critical` or `warning`)
+
+Provisioned rules cannot be edited from the UI. To change them, edit `auth-service/scripts/generate-dashboard.js` in this repo, run `npm run dashboard` and copy the file again.
+
+**Notifications are pending.** The platform has no contact point, so the rules show in **Alerting → Alert rules** and fire there, but notify nobody. Agree with the platform owner on a channel (Discord, Slack, email...). Then add a contact point and a notification policy that routes `team=ninjava` to it, in the same `alerting/` directory or in the UI. This is a platform-wide decision, so it is not part of this file.
+
+The rules depend on the metric names, which were checked against a local `grafana/otel-lgtm`. If Alloy translates them differently (step 5), regenerate them with the right names.
 
 ## 5. Verification after deploy (acceptance criteria still open)
 
@@ -112,3 +131,10 @@ Send requests through the gateway (the Postman collection in `docs/postman/` is 
 - [ ] Our RPS for `/auth/login` matches `traefik_service_requests_total` for the service within a few percent (`/health` excluded).
 - [ ] Runtime, process and pg pool metrics are visible, and the dashboard imports cleanly.
 - [ ] Hitting 50 random unknown paths adds no `http_route` series (one `404` series without a route).
+
+**Business metrics and alerts (#25)**
+- [ ] Explore → `{job="ninjava/auth-service", __name__=~"auth_.*"}` lists the metrics in [README.md](README.md#business-and-resilience-metrics-issue-25) with the same names (`auth_login_attempts_total`, `auth_invitation_redemption_age_seconds_bucket`, ...). After the Postman flow, `auth_login_attempts_total` has `outcome` = `success` and `invalid_credentials`.
+- [ ] `auth_dependency_circuit_state` is 0 for `postgres` and `redis`.
+- [ ] The "Business" row of the dashboard shows data.
+- [ ] **Alerting → Alert rules → ninjava → auth-service** lists the three rules as Normal (no errors in their health).
+- [ ] Resilience drill, at a quiet time: `docker stop` the Redis container that auth-service uses, then send a few `POST /invitations` (they answer 503). `auth_dependency_circuit_state{dependency="redis"}` reaches 2, and after about 2 minutes "auth-service: store circuit open" is Firing for `redis`. Start Redis again and send one more request: the gauge goes back to 0 and the alert resolves. Skip it if the Redis instance is shared and cannot be stopped.

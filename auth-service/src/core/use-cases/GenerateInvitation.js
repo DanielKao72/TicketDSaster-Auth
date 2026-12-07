@@ -17,12 +17,14 @@ class GenerateInvitation {
    * @param {import('../../ports/interfaces').CodeGenerator} deps.codeGenerator
    * @param {import('../../ports/interfaces').InvitationExpirationStore} deps.invitationExpirationStore
    * @param {number} deps.invitationTtlSeconds
+   * @param {import('../../ports/interfaces').AuthMetrics} deps.metrics
    */
-  constructor({ invitationRepository, codeGenerator, invitationExpirationStore, invitationTtlSeconds }) {
+  constructor({ invitationRepository, codeGenerator, invitationExpirationStore, invitationTtlSeconds, metrics }) {
     this.invitationRepository = invitationRepository;
     this.codeGenerator = codeGenerator;
     this.invitationExpirationStore = invitationExpirationStore;
     this.invitationTtlSeconds = invitationTtlSeconds;
+    this.metrics = metrics;
   }
 
   async execute({ role }) {
@@ -43,12 +45,15 @@ class GenerateInvitation {
         // (best effort) and expires on its own anyway after the TTL.
         await this.invitationExpirationStore.markActive(code, this.invitationTtlSeconds);
 
+        let saved;
         try {
-          return await this.invitationRepository.save(invitation);
+          saved = await this.invitationRepository.save(invitation);
         } catch (error) {
           await this.invitationExpirationStore.revoke(code).catch(() => {});
           throw error;
         }
+        this.metrics.invitationGenerated(role);
+        return saved;
       }
     }
 

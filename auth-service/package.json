@@ -10,6 +10,7 @@
     "test": "node --test",
     "lint": "eslint .",
     "openapi": "node scripts/generate-openapi.js",
+    "dashboard": "node scripts/generate-dashboard.js",
     "migrate": "node src/infrastructure/database/Migrator.js",
     "prepare": "cd .. && husky auth-service/.husky || true",
     "commitlint": "commitlint"

@@ -10,6 +10,7 @@ const {
   CodeGenerator,
   InvitationExpirationStore,
   UnitOfWork,
+  AuthMetrics,
 } = require('./interfaces');
 const InMemoryUserRepository = require('../adapters/repositories/InMemoryUserRepository');
 const InMemoryCredentialRepository = require('../adapters/repositories/InMemoryCredentialRepository');
@@ -29,6 +30,9 @@ const ResilientCredentialRepository = require('../adapters/resilience/ResilientC
 const ResilientInvitationRepository = require('../adapters/resilience/ResilientInvitationRepository');
 const ResilientUnitOfWork = require('../adapters/resilience/ResilientUnitOfWork');
 const ResilientInvitationExpirationStore = require('../adapters/resilience/ResilientInvitationExpirationStore');
+const NoopAuthMetrics = require('../adapters/services/NoopAuthMetrics');
+const InMemoryAuthMetrics = require('../adapters/services/InMemoryAuthMetrics');
+const OpenTelemetryAuthMetrics = require('../adapters/services/OpenTelemetryAuthMetrics');
 
 describe('ports', () => {
   test('cada adaptador real implementa su puerto', () => {
@@ -60,6 +64,17 @@ describe('ports', () => {
     assert.ok(new ResilientInvitationExpirationStore(deps) instanceof InvitationExpirationStore);
   });
 
+  // Issue #25
+  test('cada adaptador de métricas implementa AuthMetrics y todos sus métodos', () => {
+    const methods = Object.getOwnPropertyNames(AuthMetrics.prototype).filter((name) => name !== 'constructor');
+    for (const adapter of [new NoopAuthMetrics(), new InMemoryAuthMetrics(), new OpenTelemetryAuthMetrics()]) {
+      assert.ok(adapter instanceof AuthMetrics);
+      for (const method of methods) {
+        assert.notEqual(adapter[method], AuthMetrics.prototype[method], `${adapter.constructor.name}.${method}`);
+      }
+    }
+  });
+
   test('un puerto sin implementar falla de forma explícita', async () => {
     await assert.rejects(() => new UserRepository().findByUsername('x'), /Not implemented: UserRepository.findByUsername/);
     await assert.rejects(() => new PasswordHasher().hash('x'), /Not implemented: PasswordHasher.hash/);
@@ -67,5 +82,6 @@ describe('ports', () => {
     assert.throws(() => new CodeGenerator().generate(), /Not implemented: CodeGenerator.generate/);
     await assert.rejects(() => new InvitationExpirationStore().isActive('x'), /Not implemented: InvitationExpirationStore.isActive/);
     await assert.rejects(() => new UnitOfWork().run(async () => {}), /Not implemented: UnitOfWork.run/);
+    assert.throws(() => new AuthMetrics().loginAttempted('success'), /Not implemented: AuthMetrics.loginAttempted/);
   });
 });
