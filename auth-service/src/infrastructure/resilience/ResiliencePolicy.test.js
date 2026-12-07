@@ -2,11 +2,18 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 
+const { SpanStatusCode } = require('@opentelemetry/api');
+
 const ResiliencePolicy = require('./ResiliencePolicy');
+const InMemoryTracing = require('../observability/InMemoryTracing');
 const ServiceUnavailableError = require('../../core/use-cases/errors/ServiceUnavailableError');
 const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyExistsError');
+const InMemoryAuthMetrics = require('../../adapters/services/InMemoryAuthMetrics');
 
 const silentLogger = { warn: () => {} };
+
+// Issue #23: spans are kept in memory for this file's tracing tests.
+const tracing = InMemoryTracing.install();
 
 function createPolicy({
   timeoutMs = 50,
@@ -14,6 +21,7 @@ function createPolicy({
   maxAttempts = 2,
   consecutiveFailures = 3,
   halfOpenAfterMs = 60,
+  metrics,
 } = {}) {
   return new ResiliencePolicy({
     name: 'redis',
@@ -22,6 +30,7 @@ function createPolicy({
     retry: { maxAttempts, initialDelayMs: 1, maxDelayMs: 2 },
     breaker: { consecutiveFailures, halfOpenAfterMs },
     logger: silentLogger,
+    metrics,
   });
 }
 
@@ -148,5 +157,96 @@ describe('ResiliencePolicy', () => {
       () => policy.execute(flakyOperation(1)),
       (error) => error.retryAfterSeconds === 10,
     );
+  });
+});
+
+describe('ResiliencePolicy: trazas (issue #23)', () => {
+  test('cada llamada abre un span "<store> call" con la dependencia y el estado del circuito', async () => {
+    tracing.reset();
+    const policy = createPolicy();
+
+    await policy.execute(async () => 'ok');
+
+    const [span] = tracing.spans();
+    assert.equal(span.name, 'redis call');
+    assert.equal(span.attributes.dependency, 'redis');
+    assert.equal(span.attributes['circuit.state'], 'closed');
+    assert.equal(span.status.code, SpanStatusCode.UNSET);
+  });
+
+  test('los reintentos, el timeout y el fallback quedan como eventos y el span falla', async () => {
+    tracing.reset();
+    const policy = createPolicy({ timeoutMs: 10, maxAttempts: 1 });
+
+    await assert.rejects(() => policy.execute(() => sleep(50)), ServiceUnavailableError);
+
+    const [span] = tracing.spans();
+    const events = span.events.map((event) => event.name);
+    assert.ok(events.includes('timeout'), events.join());
+    assert.ok(events.includes('retry'), events.join());
+    assert.equal(events.at(-1), 'fallback');
+    assert.equal(span.status.code, SpanStatusCode.ERROR);
+  });
+
+  test('el circuito que se abre deja el evento circuit_open', async () => {
+    tracing.reset();
+    const policy = createPolicy({ maxAttempts: 0, consecutiveFailures: 1 });
+
+    await assert.rejects(() => policy.execute(flakyOperation(1)), ServiceUnavailableError);
+
+    assert.ok(tracing.spans()[0].events.some((event) => event.name === 'circuit_open'));
+  });
+
+  test('un error de negocio no marca el span como fallido', async () => {
+    tracing.reset();
+    const policy = createPolicy();
+
+    await assert.rejects(
+      () =>
+        policy.execute(async () => {
+          throw new UserAlreadyExistsError('ana');
+        }),
+      UserAlreadyExistsError,
+    );
+
+    const [span] = tracing.spans();
+    assert.equal(span.status.code, SpanStatusCode.UNSET);
+    assert.equal(span.events.length, 0);
+  });
+
+  // Issue #25: retries and fallbacks per store, and the circuit state gauge.
+  describe('métricas', () => {
+    test('cuenta reintentos y el fallback con el nombre del store', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ maxAttempts: 2, metrics });
+
+      await assert.rejects(() => policy.execute(flakyOperation(10)), ServiceUnavailableError);
+
+      assert.equal(metrics.count('dependencyRetried', 'redis'), 2);
+      assert.deepEqual(metrics.argsOf('dependencyFellBack'), [['redis']]);
+    });
+
+    test('un error de negocio no se reintenta ni cuenta como fallback', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ metrics });
+
+      await assert.rejects(() => policy.execute(async () => {
+        throw new UserAlreadyExistsError('ana');
+      }), UserAlreadyExistsError);
+
+      assert.equal(metrics.calls.length, 0);
+    });
+
+    test('el gauge lee el estado del circuito: closed y luego open', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const policy = createPolicy({ maxAttempts: 0, consecutiveFailures: 2, metrics });
+      const readState = metrics.circuitReaders.get('redis');
+
+      assert.equal(readState(), 'closed');
+      for (let call = 0; call < 2; call += 1) {
+        await assert.rejects(() => policy.execute(flakyOperation(1)));
+      }
+      assert.equal(readState(), 'open');
+    });
   });
 });

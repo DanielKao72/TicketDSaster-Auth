@@ -16,6 +16,9 @@ const InvalidCredentialsError = require('../../core/use-cases/errors/InvalidCred
 const InvalidInvitationError = require('../../core/use-cases/errors/InvalidInvitationError');
 const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyExistsError');
 const ServiceUnavailableError = require('../../core/use-cases/errors/ServiceUnavailableError');
+const Logger = require('../logging/Logger');
+const Tracing = require('../observability/Tracing');
+const NoopAuthMetrics = require('../../adapters/services/NoopAuthMetrics');
 
 // Business outcomes are answers, not failures of the store: they are never
 // retried, never count towards opening the circuit and reach the caller as is.
@@ -51,6 +54,12 @@ const STATE_NAMES = {
 //   breaker per store, shared by all of its operations.
 // - Fallback: what the caller gets once the call failed. By default a
 //   ServiceUnavailableError (503, fail closed); operations can override it.
+// Issue #23: each call runs in a `<store> call` span (attributes `dependency`,
+// `circuit.state`) that records retries, timeouts, the circuit opening and the
+// fallback as events, so a slow 503 explains itself in the trace. The span is
+// marked as failed only when the store failed, never for business errors.
+// Issue #25: retries and fallbacks are also counted per store, and the circuit
+// state is exposed as a gauge (the same value /health reports).
 class ResiliencePolicy {
   /**
    * @param {object} options
@@ -59,9 +68,19 @@ class ResiliencePolicy {
    * @param {{ maxAttempts: number, initialDelayMs: number, maxDelayMs: number }} options.retry
    * @param {{ consecutiveFailures: number, halfOpenAfterMs: number }} options.breaker
    * @param {{ warn: Function }} [options.logger]
+   * @param {import('../../ports/interfaces').AuthMetrics} [options.metrics]
    */
-  constructor({ name, timeoutMs, budgetMs, retry: retryOptions, breaker: breakerOptions, logger = console }) {
+  constructor({
+    name,
+    timeoutMs,
+    budgetMs,
+    retry: retryOptions,
+    breaker: breakerOptions,
+    logger = Logger.silent(),
+    metrics = new NoopAuthMetrics(),
+  }) {
     this.name = name;
+    this.metrics = metrics;
     this.retryAfterSeconds = Math.ceil(breakerOptions.halfOpenAfterMs / 1000);
     this.handler = handleWhen((error) => !isBusinessError(error));
 
@@ -81,9 +100,27 @@ class ResiliencePolicy {
       breaker: new ConsecutiveBreaker(breakerOptions.consecutiveFailures),
     });
 
-    this.circuitBreakerPolicy.onBreak(() => logger.warn(`[auth-service] ${name} circuit open`));
-    this.circuitBreakerPolicy.onHalfOpen(() => logger.warn(`[auth-service] ${name} circuit half-open`));
-    this.circuitBreakerPolicy.onReset(() => logger.warn(`[auth-service] ${name} circuit closed`));
+    this.circuitBreakerPolicy.onBreak(() => logger.warn({ dependency: name, circuit: 'open' }, `${name} circuit open`));
+    this.circuitBreakerPolicy.onHalfOpen(() =>
+      logger.warn({ dependency: name, circuit: 'half-open' }, `${name} circuit half-open`),
+    );
+    this.circuitBreakerPolicy.onReset(() => logger.warn({ dependency: name, circuit: 'closed' }, `${name} circuit closed`));
+
+    // cockatiel emits these synchronously inside the call, so the active span
+    // is the one execute() opened for that call.
+    this.retryPolicy.onRetry((reason) => {
+      metrics.dependencyRetried(name);
+      Tracing.addEvent('retry', {
+        'retry.attempt': reason.attempt,
+        'retry.delay_ms': reason.delay,
+        ...('error' in reason && { 'error.type': reason.error?.name }),
+      });
+    });
+    this.timeoutPolicy.onTimeout(() => Tracing.addEvent('timeout', { 'timeout.ms': timeoutMs }));
+    this.budgetPolicy?.onTimeout(() => Tracing.addEvent('budget_exceeded', { 'budget.ms': budgetMs }));
+    this.circuitBreakerPolicy.onBreak(() => Tracing.addEvent('circuit_open'));
+
+    metrics.observeCircuitState(name, () => this.state);
   }
 
   /**
@@ -100,21 +137,34 @@ class ResiliencePolicy {
    * @returns {Promise<T>}
    */
   execute(operation, { idempotent = true, timeout: withTimeout = true, fallback: onFailure } = {}) {
-    const policies = [
-      fallback(this.handler, onFailure ?? (() => this.unavailable())),
-      this.circuitBreakerPolicy,
-    ];
-    if (withTimeout && this.budgetPolicy) {
-      policies.push(this.budgetPolicy);
-    }
-    if (idempotent) {
-      policies.push(this.retryPolicy);
-    }
-    if (withTimeout) {
-      policies.push(this.timeoutPolicy);
-    }
+    const attributes = { dependency: this.name, 'resilience.idempotent': idempotent, 'circuit.state': this.state };
 
-    return wrap(...policies).execute(() => operation());
+    return Tracing.inSpan(
+      `${this.name} call`,
+      attributes,
+      (span) => {
+        const serveFallback = () => {
+          span.addEvent('fallback', { 'circuit.state': this.state });
+          this.metrics.dependencyFellBack(this.name);
+          Tracing.markFailed(span, `${this.name} unavailable`);
+          return onFailure ? onFailure() : this.unavailable();
+        };
+
+        const policies = [fallback(this.handler, serveFallback), this.circuitBreakerPolicy];
+        if (withTimeout && this.budgetPolicy) {
+          policies.push(this.budgetPolicy);
+        }
+        if (idempotent) {
+          policies.push(this.retryPolicy);
+        }
+        if (withTimeout) {
+          policies.push(this.timeoutPolicy);
+        }
+
+        return wrap(...policies).execute(() => operation());
+      },
+      { isError: (error) => !isBusinessError(error) },
+    );
   }
 
   unavailable() {

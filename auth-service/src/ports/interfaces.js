@@ -128,6 +128,100 @@ class UnitOfWork {
   }
 }
 
+/**
+ * Business and resilience metrics (issue #25). Each method names an outcome
+ * the service decides; adapters turn it into counters and histograms. Every
+ * argument takes one of a fixed set of values (see AuthMetrics.VALUES): never
+ * a username, user id, IP, token or invitation code.
+ */
+class AuthMetrics {
+  static VALUES = Object.freeze({
+    loginOutcome: ['success', 'invalid_credentials', 'unavailable', 'rate_limited'],
+    registrationOutcome: [
+      'success',
+      'invitation_not_found',
+      'invitation_used',
+      'invitation_expired',
+      'user_exists',
+      'invalid_input',
+      'unavailable',
+    ],
+    role: ['VENUE_OWNER', 'ORGANIZER', 'unknown'],
+    tokenValidationOutcome: ['valid', 'invalid', 'expired'],
+    rateLimitedRoute: ['/auth/login', '/invitations'],
+    hashOperation: ['hash', 'compare'],
+    dependency: ['postgres', 'redis'],
+    circuitState: ['closed', 'half-open', 'open'],
+  });
+
+  /** @param {'success' | 'invalid_credentials' | 'unavailable' | 'rate_limited'} outcome */
+  loginAttempted(outcome) {
+    throw notImplemented('AuthMetrics', 'loginAttempted');
+  }
+
+  /**
+   * @param {string} outcome one of AuthMetrics.VALUES.registrationOutcome
+   * @param {'VENUE_OWNER' | 'ORGANIZER' | 'unknown'} role unknown until the invitation is read
+   */
+  registrationAttempted(outcome, role) {
+    throw notImplemented('AuthMetrics', 'registrationAttempted');
+  }
+
+  /** @param {'VENUE_OWNER' | 'ORGANIZER'} role */
+  invitationGenerated(role) {
+    throw notImplemented('AuthMetrics', 'invitationGenerated');
+  }
+
+  /** @param {number} ageSeconds time between generating and consuming the code */
+  invitationRedeemed(ageSeconds) {
+    throw notImplemented('AuthMetrics', 'invitationRedeemed');
+  }
+
+  /** @param {'VENUE_OWNER' | 'ORGANIZER'} role */
+  tokenIssued(role) {
+    throw notImplemented('AuthMetrics', 'tokenIssued');
+  }
+
+  /** @param {'valid' | 'invalid' | 'expired'} outcome */
+  tokenValidated(outcome) {
+    throw notImplemented('AuthMetrics', 'tokenValidated');
+  }
+
+  /** @param {'/auth/login' | '/invitations'} route */
+  rateLimited(route) {
+    throw notImplemented('AuthMetrics', 'rateLimited');
+  }
+
+  staffGuardRejected() {
+    throw notImplemented('AuthMetrics', 'staffGuardRejected');
+  }
+
+  /** @param {'hash' | 'compare'} operation @param {number} seconds */
+  passwordHashed(operation, seconds) {
+    throw notImplemented('AuthMetrics', 'passwordHashed');
+  }
+
+  /** @param {'postgres' | 'redis'} dependency */
+  dependencyRetried(dependency) {
+    throw notImplemented('AuthMetrics', 'dependencyRetried');
+  }
+
+  /** @param {'postgres' | 'redis'} dependency the fallback answered instead of the store */
+  dependencyFellBack(dependency) {
+    throw notImplemented('AuthMetrics', 'dependencyFellBack');
+  }
+
+  /**
+   * Registers how to read a dependency's circuit state; the gauge calls it on
+   * every collection.
+   * @param {'postgres' | 'redis'} dependency
+   * @param {() => 'closed' | 'half-open' | 'open'} readState
+   */
+  observeCircuitState(dependency, readState) {
+    throw notImplemented('AuthMetrics', 'observeCircuitState');
+  }
+}
+
 module.exports = {
   UserRepository,
   CredentialRepository,
@@ -137,4 +231,5 @@ module.exports = {
   CodeGenerator,
   InvitationExpirationStore,
   UnitOfWork,
+  AuthMetrics,
 };

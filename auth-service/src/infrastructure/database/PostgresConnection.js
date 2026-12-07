@@ -1,12 +1,14 @@
 const { Pool } = require('pg');
 
+const Logger = require('../logging/Logger');
+
 // Owns the Postgres connection pool shared by every Postgres adapter.
 class PostgresConnection {
   /**
    * @param {{ url: string, timeoutMs?: number }} databaseConfig
-   * @param {{ logger?: Pick<Console, 'error'> }} [options]
+   * @param {{ logger?: { error: Function } }} [options]
    */
-  constructor({ url, timeoutMs }, { logger = console } = {}) {
+  constructor({ url, timeoutMs }, { logger = Logger.silent() } = {}) {
     // With timeoutMs the driver enforces the timeout itself, so a slow
     // statement really fails (and a transaction rolls back) instead of being
     // merely abandoned by the resilience policy while it keeps running. The
@@ -23,7 +25,7 @@ class PostgresConnection {
     // that client by itself, and the next query either gets a fresh one or
     // fails into the resilience policy (503).
     this.pool.on('error', (error) => {
-      logger.error('[auth-service] postgres idle client error:', error.message);
+      logger.error({ err: error, dependency: 'postgres' }, 'postgres idle client error');
     });
   }
 

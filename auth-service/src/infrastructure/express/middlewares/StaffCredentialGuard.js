@@ -1,5 +1,7 @@
 const { createHash, timingSafeEqual } = require('node:crypto');
 
+const NoopAuthMetrics = require('../../../adapters/services/NoopAuthMetrics');
+
 // PA-01-T2 / PA-01.4: guard for staff-only routes (POST /invitations). The
 // staff credential comes from configuration (STAFF_USERNAME / STAFF_PASSWORD
 // through src/infrastructure/config/Env.js), never from source code. Rejected
@@ -15,7 +17,12 @@ class StaffCredentialGuard {
   #username;
   #password;
 
-  constructor({ username, password }) {
+  /**
+   * @param {{ username: string, password: string }} credentials
+   * @param {{ metrics?: import('../../../ports/interfaces').AuthMetrics }} [options] counts
+   *   every rejection (issue #25)
+   */
+  constructor({ username, password }, { metrics = new NoopAuthMetrics() } = {}) {
     // Fail closed: an empty configured credential must never match an empty one
     // sent by the caller, so the app refuses to start instead.
     if (!username || !password) {
@@ -24,19 +31,20 @@ class StaffCredentialGuard {
 
     this.#username = username;
     this.#password = password;
+    this.metrics = metrics;
   }
 
   handle = (req, res, next) => {
     const { authorization } = req.headers;
 
     if (!authorization) {
-      return StaffCredentialGuard.#reject(res, 'Staff credential required');
+      return this.#reject(res, 'Staff credential required');
     }
 
     const credentials = StaffCredentialGuard.parseBasicCredentials(authorization);
 
     if (!credentials) {
-      return StaffCredentialGuard.#reject(res, 'Invalid staff credential');
+      return this.#reject(res, 'Invalid staff credential');
     }
 
     // Both comparisons always run, so a wrong username does not answer faster
@@ -45,7 +53,7 @@ class StaffCredentialGuard {
     const passwordMatches = StaffCredentialGuard.#safeEqual(credentials.password, this.#password);
 
     if (!usernameMatches || !passwordMatches) {
-      return StaffCredentialGuard.#reject(res, 'Invalid staff credential');
+      return this.#reject(res, 'Invalid staff credential');
     }
 
     return next();
@@ -84,7 +92,8 @@ class StaffCredentialGuard {
     return timingSafeEqual(StaffCredentialGuard.#digest(received), StaffCredentialGuard.#digest(expected));
   }
 
-  static #reject(res, message) {
+  #reject(res, message) {
+    this.metrics.staffGuardRejected();
     return res.status(401).set('WWW-Authenticate', StaffCredentialGuard.CHALLENGE).json({ error: message });
   }
 }

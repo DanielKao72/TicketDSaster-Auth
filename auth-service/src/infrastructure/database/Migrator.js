@@ -62,14 +62,17 @@ class Migrator {
 if (require.main === module) {
   const config = require('../config/Env');
   const PostgresConnection = require('./PostgresConnection');
+  const Logger = require('../logging/Logger');
+
+  const logger = Logger.create({ level: config.logLevel, version: config.version, env: config.nodeEnv });
 
   (async () => {
-    const connection = new PostgresConnection(config.database);
+    const connection = new PostgresConnection(config.database, { logger });
     try {
       const applied = await new Migrator({ pool: connection.pool }).migrate();
-      console.log(`[migrate] applied ${applied.length} migration(s)${applied.length ? `: ${applied.join(', ')}` : ''}`);
+      logger.info({ applied }, `applied ${applied.length} migration(s)`);
     } catch (error) {
-      console.error(`[migrate] ${error.message}`);
+      logger.error({ err: error }, 'migration failed');
       process.exitCode = 1;
     } finally {
       await connection.close();

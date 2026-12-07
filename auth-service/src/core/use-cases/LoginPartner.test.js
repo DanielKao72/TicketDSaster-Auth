@@ -5,12 +5,15 @@ const LoginPartner = require('./LoginPartner');
 const InvalidCredentialsError = require('./errors/InvalidCredentialsError');
 const BcryptPasswordHasher = require('../../adapters/services/BcryptPasswordHasher');
 const InMemoryUserRepository = require('../../adapters/repositories/InMemoryUserRepository');
+const NoopAuthMetrics = require('../../adapters/services/NoopAuthMetrics');
+const InMemoryAuthMetrics = require('../../adapters/services/InMemoryAuthMetrics');
+const ServiceUnavailableError = require('./errors/ServiceUnavailableError');
 
 const passwordHasher = new BcryptPasswordHasher();
 
 // Builds the use case with the given stores and runs it with the remaining input.
-function loginPartner({ userRepository, credentialRepository, ...input }) {
-  return new LoginPartner({ userRepository, credentialRepository, passwordHasher }).execute(input);
+function loginPartner({ userRepository, credentialRepository, metrics = new NoopAuthMetrics(), ...input }) {
+  return new LoginPartner({ userRepository, credentialRepository, passwordHasher, metrics }).execute(input);
 }
 
 function makeFakeUserRepository(user) {
@@ -107,6 +110,7 @@ describe('LoginPartner', () => {
         userRepository: makeFakeUserRepository({ id: 'u1', username: 'venue1' }),
         credentialRepository: makeFakeCredentialRepository({ userId: 'u1', passwordHash: 'x' }),
         passwordHasher: spyHasher,
+        metrics: new NoopAuthMetrics(),
       });
 
       await assert.rejects(() => login.execute({ username: 'no-existe', password: 'x' }), InvalidCredentialsError);
@@ -122,11 +126,56 @@ describe('LoginPartner', () => {
         userRepository: makeFakeUserRepository({ id: 'u1', username: 'venue1' }),
         credentialRepository: makeFakeCredentialRepository({ userId: 'otro', passwordHash: 'x' }),
         passwordHasher: spyHasher,
+        metrics: new NoopAuthMetrics(),
       });
 
       await assert.rejects(() => login.execute({ username: 'venue1', password: 'x' }), InvalidCredentialsError);
 
       assert.equal(spyHasher.calls.compare, 1);
+    });
+  });
+
+  // Issue #25: every attempt is counted once, by outcome.
+  describe('métricas', () => {
+    const user = { id: 'u1', username: 'venue1', role: 'VENUE_OWNER' };
+    let credential;
+
+    test('cuenta success, invalid_credentials para usuario desconocido y password incorrecto', async () => {
+      credential = { userId: 'u1', passwordHash: await passwordHasher.hash('mySecret123') };
+      const metrics = new InMemoryAuthMetrics();
+      const stores = {
+        userRepository: makeFakeUserRepository(user),
+        credentialRepository: makeFakeCredentialRepository(credential),
+        metrics,
+      };
+
+      await loginPartner({ ...stores, username: 'venue1', password: 'mySecret123' });
+      await assert.rejects(() => loginPartner({ ...stores, username: 'no-existe', password: 'mySecret123' }));
+      await assert.rejects(() => loginPartner({ ...stores, username: 'venue1', password: 'wrongPassword1' }));
+
+      assert.deepEqual(metrics.argsOf('loginAttempted'), [['success'], ['invalid_credentials'], ['invalid_credentials']]);
+    });
+
+    test('cuenta unavailable si un store no responde, y no cuenta otros errores', async () => {
+      const metrics = new InMemoryAuthMetrics();
+      const unavailable = {
+        findByUsername: async () => {
+          throw new ServiceUnavailableError({ dependency: 'postgres', retryAfterSeconds: 10 });
+        },
+      };
+      const broken = {
+        findByUsername: async () => {
+          throw new Error('bug');
+        },
+      };
+
+      await assert.rejects(
+        () => loginPartner({ userRepository: unavailable, credentialRepository: {}, metrics, username: 'a', password: 'b' }),
+        ServiceUnavailableError,
+      );
+      await assert.rejects(() => loginPartner({ userRepository: broken, credentialRepository: {}, metrics, username: 'a', password: 'b' }));
+
+      assert.deepEqual(metrics.argsOf('loginAttempted'), [['unavailable']]);
     });
   });
 });
