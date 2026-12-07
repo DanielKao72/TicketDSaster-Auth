@@ -21,6 +21,7 @@ const Telemetry = require(${JSON.stringify(TELEMETRY)});
 const log = Logger.create({});
 trace.getTracer('test').startActiveSpan('work', (span) => { log.info('inside'); span.end(); });
 log.info('outside');
+log.info({ tracing: Telemetry.provider !== null, metrics: Telemetry.meterProvider !== null }, 'providers');
 Telemetry.shutdown().then(() => log.info({ started: Telemetry.provider !== null }, 'done'));
 `;
 
@@ -46,6 +47,22 @@ describe('Telemetry (issue #23)', () => {
     );
   });
 
+  test('las metricas se exportan cada 15 s salvo que OTEL_METRIC_EXPORT_INTERVAL diga otra cosa (issue #24)', () => {
+    assert.equal(Telemetry.metricExportIntervalMs({}), 15000);
+    assert.equal(Telemetry.metricExportIntervalMs({ OTEL_METRIC_EXPORT_INTERVAL: '5000' }), 5000);
+    assert.equal(Telemetry.metricExportIntervalMs({ OTEL_METRIC_EXPORT_INTERVAL: 'abc' }), 15000);
+    assert.equal(Telemetry.metricExportIntervalMs({ OTEL_METRIC_EXPORT_INTERVAL: '-1' }), 15000);
+  });
+
+  test('las metricas de host se limitan al proceso (issue #24)', () => {
+    assert.deepEqual(Telemetry.HOST_METRIC_GROUPS, ['process.cpu', 'process.memory']);
+  });
+
+  test('las instrumentaciones incluyen las metricas de runtime de Node (issue #24)', () => {
+    const names = Telemetry.instrumentations().map((i) => i.instrumentationName);
+    assert.ok(names.some((name) => name.endsWith('instrumentation-runtime-node')), names.join());
+  });
+
   test('los spans de Redis guardan solo el comando, nunca la clave con el codigo de invitacion', () => {
     assert.equal(Telemetry.redisStatement('EXISTS', ['invitation:SECRETCODE']), 'EXISTS');
   });
@@ -65,6 +82,7 @@ describe('Telemetry (issue #23)', () => {
     assert.match(byMsg('inside').trace_id, /^[0-9a-f]{32}$/);
     assert.match(byMsg('inside').span_id, /^[0-9a-f]{16}$/);
     assert.equal(byMsg('outside').trace_id, undefined);
+    assert.deepEqual([byMsg('providers').tracing, byMsg('providers').metrics], [true, true]);
     assert.equal(byMsg('done').started, false);
     assert.equal(stderr, '');
   });
@@ -73,6 +91,7 @@ describe('Telemetry (issue #23)', () => {
     const { byMsg, stderr } = await runPreloaded({});
 
     assert.equal(byMsg('inside').trace_id, undefined);
+    assert.deepEqual([byMsg('providers').tracing, byMsg('providers').metrics], [false, false]);
     assert.equal(stderr, '');
   });
 });
