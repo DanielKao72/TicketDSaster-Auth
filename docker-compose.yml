@@ -63,6 +63,21 @@ services:
     networks:
       - dsaster-net
 
+  # Issue #23: Grafana + Tempo + Loki + Prometheus en un solo contenedor, para
+  # ver las trazas en local sin Shrine. Solo arranca con el perfil:
+  #   docker compose --profile observability up
+  # y OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-lgtm:4318 en auth-service/.env.
+  # Grafana queda en http://localhost:3000 (admin/admin).
+  otel-lgtm:
+    image: grafana/otel-lgtm
+    container_name: ticketdsaster-auth-otel-lgtm
+    profiles: ["observability"]
+    ports:
+      - "3000:3000" # Grafana
+      - "4318:4318" # OTLP HTTP
+    networks:
+      - dsaster-net
+
   # Placeholders para cuando Aura y SubAgentes conecten sus servicios
   # y necesiten validar el JWT emitido por auth-service.
   #

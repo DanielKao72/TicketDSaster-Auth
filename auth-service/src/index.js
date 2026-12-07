@@ -1,3 +1,7 @@
+// First require, so express, pg, redis and pino load after OpenTelemetry has
+// patched them (issue #23). The start scripts and the Docker image also preload
+// it with --require; loading it twice is harmless.
+const Telemetry = require('./infrastructure/observability/Telemetry');
 const App = require('./infrastructure/express/App');
 const Persistence = require('./infrastructure/Persistence');
 const Logger = require('./infrastructure/logging/Logger');
@@ -17,7 +21,8 @@ async function start() {
 
   const shutdown = (signal) => {
     logger.info({ signal }, 'shutting down');
-    server.close(() => persistence.close());
+    // Telemetry last, so the spans of the final requests are flushed too.
+    server.close(() => persistence.close().finally(() => Telemetry.shutdown()));
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
