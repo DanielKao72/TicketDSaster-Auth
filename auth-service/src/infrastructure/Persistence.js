@@ -13,6 +13,7 @@ const ResilientInvitationRepository = require('../adapters/resilience/ResilientI
 const ResilientUnitOfWork = require('../adapters/resilience/ResilientUnitOfWork');
 const ResilientInvitationExpirationStore = require('../adapters/resilience/ResilientInvitationExpirationStore');
 const Logger = require('./logging/Logger');
+const NoopAuthMetrics = require('../adapters/services/NoopAuthMetrics');
 
 // Opens the real stores (Postgres for users and invitations, Redis for the
 // invitation time window) and returns the adapters App expects. App itself
@@ -21,12 +22,12 @@ const Logger = require('./logging/Logger');
 // through the store's ResiliencePolicy: one policy, and so one circuit
 // breaker, per store.
 class Persistence {
-  constructor({ postgres, redis, resilienceConfig, logger = Logger.silent() }) {
+  constructor({ postgres, redis, resilienceConfig, logger = Logger.silent(), metrics = new NoopAuthMetrics() }) {
     this.postgres = postgres;
     this.redis = redis;
     this.resilience = {
-      postgres: new ResiliencePolicy({ name: 'postgres', ...resilienceConfig.postgres, logger }),
-      redis: new ResiliencePolicy({ name: 'redis', ...resilienceConfig.redis, logger }),
+      postgres: new ResiliencePolicy({ name: 'postgres', ...resilienceConfig.postgres, logger, metrics }),
+      redis: new ResiliencePolicy({ name: 'redis', ...resilienceConfig.redis, logger, metrics }),
     };
 
     const db = postgres.pool;
@@ -51,9 +52,9 @@ class Persistence {
    *   redis: { url: string },
    *   resilience: { postgres: { timeoutMs: number }, redis: { timeoutMs: number } },
    * }} config
-   * @param {{ logger?: import('pino').Logger }} [options]
+   * @param {{ logger?: import('pino').Logger, metrics?: import('../ports/interfaces').AuthMetrics }} [options]
    */
-  static async connect(config, { logger = Logger.silent() } = {}) {
+  static async connect(config, { logger = Logger.silent(), metrics } = {}) {
     const postgres = new PostgresConnection(
       { ...config.database, timeoutMs: config.resilience.postgres.timeoutMs },
       { logger },
@@ -70,7 +71,7 @@ class Persistence {
       throw error;
     }
 
-    return new Persistence({ postgres, redis, resilienceConfig: config.resilience, logger });
+    return new Persistence({ postgres, redis, resilienceConfig: config.resilience, logger, metrics });
   }
 
   // Migrations run on their own short-lived pool without the request timeout

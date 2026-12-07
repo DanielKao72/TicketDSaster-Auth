@@ -5,15 +5,20 @@ const Telemetry = require('./infrastructure/observability/Telemetry');
 const App = require('./infrastructure/express/App');
 const Persistence = require('./infrastructure/Persistence');
 const Logger = require('./infrastructure/logging/Logger');
+const OpenTelemetryAuthMetrics = require('./adapters/services/OpenTelemetryAuthMetrics');
 const config = require('./infrastructure/config/Env');
 
 // Issue #22: one logger for the whole process, JSON lines on stdout, passed
 // down through constructors.
 const logger = Logger.create({ level: config.logLevel, version: config.version, env: config.nodeEnv });
 
+// Issue #25: business and resilience metrics on the global MeterProvider that
+// Telemetry registered (a no-op when telemetry is off).
+const metrics = new OpenTelemetryAuthMetrics();
+
 async function start() {
-  const persistence = await Persistence.connect(config, { logger });
-  const app = new App({ ...persistence.dependencies, logger }).build();
+  const persistence = await Persistence.connect(config, { logger, metrics });
+  const app = new App({ ...persistence.dependencies, logger, metrics }).build();
 
   const server = app.listen(config.port, () => {
     logger.info({ port: config.port }, 'service started');

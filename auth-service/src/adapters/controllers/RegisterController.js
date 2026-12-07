@@ -1,20 +1,30 @@
 const UserAlreadyExistsError = require('../../core/use-cases/errors/UserAlreadyExistsError');
 const InvalidInvitationError = require('../../core/use-cases/errors/InvalidInvitationError');
+const NoopAuthMetrics = require('../services/NoopAuthMetrics');
 
 // POST /auth/register (PA-02..PA-06): translates HTTP in and out of RegisterPartner.
 class RegisterController {
-  /** @param {{ registerPartner: import('../../core/use-cases/RegisterPartner') }} deps */
-  constructor({ registerPartner }) {
+  /**
+   * @param {object} deps
+   * @param {import('../../core/use-cases/RegisterPartner')} deps.registerPartner
+   * @param {import('../../ports/interfaces').AuthMetrics} [deps.metrics]
+   */
+  constructor({ registerPartner, metrics = new NoopAuthMetrics() }) {
     this.registerPartner = registerPartner;
+    this.metrics = metrics;
   }
 
   handle = async (req, res, next) => {
     const { username, password, invitationCode } = req.body;
 
+    // Issue #25: rejected before the use case runs, but still part of the
+    // registration funnel.
     if (!username || !password || !invitationCode) {
+      this.metrics.registrationAttempted('invalid_input', 'unknown');
       return res.status(400).json({ error: 'username, password and invitationCode are required' });
     }
     if ([username, password, invitationCode].some((field) => typeof field !== 'string')) {
+      this.metrics.registrationAttempted('invalid_input', 'unknown');
       return res.status(400).json({ error: 'username, password and invitationCode must be strings' });
     }
 

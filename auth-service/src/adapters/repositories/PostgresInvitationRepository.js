@@ -33,7 +33,9 @@ class PostgresInvitationRepository extends InvitationRepository {
       [invitation.code, invitation.role, invitation.used, invitation.usedAt, invitation.createdAt],
     );
     if (rowCount === 0) {
-      throw new InvalidInvitationError('Invitation code has already been used');
+      throw new InvalidInvitationError('Invitation code has already been used', {
+        reason: InvalidInvitationError.REASONS.USED,
+      });
     }
     return invitation;
   }

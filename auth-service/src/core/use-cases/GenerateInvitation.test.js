@@ -5,6 +5,8 @@ const GenerateInvitation = require('./GenerateInvitation');
 const InMemoryInvitationRepository = require('../../adapters/repositories/InMemoryInvitationRepository');
 const InMemoryInvitationExpirationStore = require('../../adapters/repositories/InMemoryInvitationExpirationStore');
 const DomainError = require('../domain/errors/DomainError');
+const NoopAuthMetrics = require('../../adapters/services/NoopAuthMetrics');
+const InMemoryAuthMetrics = require('../../adapters/services/InMemoryAuthMetrics');
 
 function buildGenerateInvitation({ codes = ['CODE-0001-AAAA'], invitationRepository } = {}) {
   const repository = invitationRepository ?? new InMemoryInvitationRepository();
@@ -17,6 +19,7 @@ function buildGenerateInvitation({ codes = ['CODE-0001-AAAA'], invitationReposit
       codeGenerator: { generate: () => pendingCodes.shift() ?? 'CODE-FALLBACK' },
       invitationExpirationStore: new InMemoryInvitationExpirationStore(),
       invitationTtlSeconds: 300,
+      metrics: new NoopAuthMetrics(),
     }),
   };
 }
@@ -49,6 +52,7 @@ describe('GenerateInvitation', () => {
       codeGenerator: { generate: () => 'CODE-0001-AAAA' },
       invitationExpirationStore: { markActive: async (...args) => calls.push(args) },
       invitationTtlSeconds: 300,
+      metrics: new NoopAuthMetrics(),
     });
 
     await generateInvitation.execute({ role: 'ORGANIZER' });
@@ -90,6 +94,7 @@ describe('GenerateInvitation', () => {
       codeGenerator: { generate: () => 'CODE-0001-AAAA' },
       invitationExpirationStore: new InMemoryInvitationExpirationStore(),
       invitationTtlSeconds: 300,
+      metrics: new NoopAuthMetrics(),
     });
 
     await generateInvitation.execute({ role: 'ORGANIZER' });
@@ -112,6 +117,7 @@ describe('GenerateInvitation', () => {
           revoke: async () => {},
         },
         invitationTtlSeconds: 300,
+        metrics: new NoopAuthMetrics(),
       });
 
       await assert.rejects(() => generateInvitation.execute({ role: 'ORGANIZER' }), /redis down/);
@@ -129,6 +135,7 @@ describe('GenerateInvitation', () => {
         codeGenerator: { generate: () => 'CODE-0001-AAAA' },
         invitationExpirationStore,
         invitationTtlSeconds: 300,
+        metrics: new NoopAuthMetrics(),
       });
 
       await assert.rejects(() => generateInvitation.execute({ role: 'ORGANIZER' }), /postgres down/);
@@ -150,9 +157,48 @@ describe('GenerateInvitation', () => {
           },
         },
         invitationTtlSeconds: 300,
+        metrics: new NoopAuthMetrics(),
       });
 
       await assert.rejects(() => generateInvitation.execute({ role: 'ORGANIZER' }), /postgres down/);
+    });
+  });
+
+  // Issue #25: one count per invitation actually stored, by role.
+  describe('métricas', () => {
+    function build(invitationRepository = new InMemoryInvitationRepository()) {
+      const metrics = new InMemoryAuthMetrics();
+      const generateInvitation = new GenerateInvitation({
+        invitationRepository,
+        codeGenerator: { generate: () => 'CODE-0001-AAAA' },
+        invitationExpirationStore: new InMemoryInvitationExpirationStore(),
+        invitationTtlSeconds: 300,
+        metrics,
+      });
+      return { metrics, generateInvitation };
+    }
+
+    test('cuenta la invitación generada con su rol', async () => {
+      const { metrics, generateInvitation } = build();
+
+      await generateInvitation.execute({ role: 'ORGANIZER' });
+
+      assert.deepEqual(metrics.argsOf('invitationGenerated'), [['ORGANIZER']]);
+    });
+
+    test('no cuenta nada si el rol es inválido o el store falla', async () => {
+      const failingRepository = new InMemoryInvitationRepository();
+      failingRepository.save = async () => {
+        throw new Error('postgres down');
+      };
+      const invalid = build();
+      const failing = build(failingRepository);
+
+      await assert.rejects(() => invalid.generateInvitation.execute({ role: 'ADMIN' }));
+      await assert.rejects(() => failing.generateInvitation.execute({ role: 'ORGANIZER' }));
+
+      assert.equal(invalid.metrics.calls.length, 0);
+      assert.equal(failing.metrics.calls.length, 0);
     });
   });
 });
