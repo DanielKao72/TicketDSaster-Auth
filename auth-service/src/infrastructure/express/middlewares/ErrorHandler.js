@@ -1,6 +1,7 @@
 const DomainError = require('../../../core/domain/errors/DomainError');
 const ServiceUnavailableError = require('../../../core/use-cases/errors/ServiceUnavailableError');
 const Logger = require('../../logging/Logger');
+const Tracing = require('../../observability/Tracing');
 
 // Centralized error handling (docs/contributing/code-standards.md): controllers
 // forward with next(error) instead of mapping every failure inline.
@@ -31,7 +32,10 @@ class ErrorHandler {
     }
 
     (req.log ?? this.logger).error({ err: error }, 'unexpected error');
-    return res.status(500).json({ error: 'Internal server error' });
+    // Issue #23: the trace id lets a bug report point straight to the trace
+    // in Tempo. Omitted when tracing is off.
+    const traceId = Tracing.currentTraceId();
+    return res.status(500).json({ error: 'Internal server error', ...(traceId && { traceId }) });
   };
 }
 

@@ -35,7 +35,14 @@ function buildSpec() {
           Error: {
             type: 'object',
             required: ['error'],
-            properties: { error: { type: 'string', example: 'Invalid username or password' } },
+            properties: {
+              error: { type: 'string', example: 'Invalid username or password' },
+              traceId: {
+                type: 'string',
+                description: 'Only on 500 responses while tracing is on: the trace id to look up in Tempo.',
+                example: '4bf92f3577b34da6a3ce929d0e0e4736',
+              },
+            },
           },
           Role: {
             type: 'string',
